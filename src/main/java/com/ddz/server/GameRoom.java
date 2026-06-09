@@ -5,6 +5,7 @@ import com.ddz.common.Card;
 import com.ddz.common.Message;
 import com.ddz.common.MessageType;
 import com.ddz.common.Player;
+import com.ddz.common.RoomInfo;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -14,6 +15,12 @@ import java.util.stream.Collectors;
 
 public class GameRoom {
     private static final int NUM_PLAYERS = 3;
+
+    private final String roomId;
+    private final String roomName;
+    private final String password;
+    private final RoomLobby lobby;
+
     private final Map<String, ClientHandler> players = new ConcurrentHashMap<>();
     private final List<String> playerIds = new ArrayList<>();
 
@@ -37,10 +44,33 @@ public class GameRoom {
         WAITING, BIDDING, PLAYING, INTERMISSION
     }
 
+    public GameRoom(String roomId, String roomName, String password, RoomLobby lobby) {
+        this.roomId = roomId;
+        this.roomName = roomName;
+        this.password = password;
+        this.lobby = lobby;
+    }
+
+    public String getRoomId() { return roomId; }
+    public String getRoomName() { return roomName; }
+    public boolean isPasswordProtected() { return password != null && !password.isEmpty(); }
+    public boolean checkPassword(String input) { return password != null && password.equals(input); }
+    public int getPlayerCount() { return players.size(); }
+    public int getMaxPlayers() { return NUM_PLAYERS; }
+
+    public RoomInfo getRoomInfo() {
+        String hostName = "";
+        if (!playerIds.isEmpty()) {
+            ClientHandler host = players.get(playerIds.get(0));
+            if (host != null) hostName = host.getPlayer().getName();
+        }
+        return new RoomInfo(roomId, roomName, isPasswordProtected(),
+                players.size(), NUM_PLAYERS, gameState.name(), hostName);
+    }
+
     public synchronized void addPlayer(ClientHandler clientHandler) {
         if (players.size() >= NUM_PLAYERS && !playerIds.contains(clientHandler.getPlayer().getId())) {
-            clientHandler.sendMessage(new Message(MessageType.PROMPT, "房间已满，无法加入。"));
-            try { clientHandler.getSocket().close(); } catch (Exception e) {}
+            clientHandler.sendMessage(new Message(MessageType.ROOM_JOIN_FAILED, "房间已满"));
             return;
         }
 
@@ -52,17 +82,24 @@ public class GameRoom {
             playerIds.add(playerId);
         }
 
-        System.out.println("玩家 " + player.getName() + "(" + playerId + ") 加入房间. 当前人数: " + players.size());
+        clientHandler.setCurrentRoom(this);
+
+        System.out.println("[房间" + roomId + "] 玩家 " + player.getName() + "(" + playerId + ") 加入. 当前人数: " + players.size());
 
         Map<String, String> playerNames = getPlayerNamesMap();
         Map<String, Object> payload = new HashMap<>();
         payload.put("playerId", playerId);
         payload.put("playerNames", playerNames);
+        payload.put("roomId", roomId);
+        payload.put("roomName", roomName);
         broadcastAll(new Message(MessageType.REGISTER_SUCCESS, payload));
+
+        if (lobby != null) lobby.onRoomStateChanged(roomId);
 
         if (players.size() == NUM_PLAYERS) {
             this.gameState = GameState.INTERMISSION;
             broadcastAll(new Message(MessageType.PROMPT, "玩家已满，请输入 'ready' 开始第一局游戏！"));
+            if (lobby != null) lobby.onRoomStateChanged(roomId);
         }
     }
 
@@ -106,7 +143,8 @@ public class GameRoom {
     private void startGame() {
         resetForNewGame();
         this.gameState = GameState.BIDDING;
-        System.out.println("新一局游戏开始！");
+        if (lobby != null) lobby.onRoomStateChanged(roomId);
+        System.out.println("[房间" + roomId + "] 新一局游戏开始！");
 
         deck = new ArrayList<>();
         for (Card card : Card.values()) {
@@ -194,6 +232,7 @@ public class GameRoom {
         landlordHandler.sendMessage(new Message(MessageType.DEAL_CARDS, handUpdatePayload));
 
         gameState = GameState.PLAYING;
+        if (lobby != null) lobby.onRoomStateChanged(roomId);
         broadcastGameState();
     }
 
@@ -264,26 +303,16 @@ public class GameRoom {
         broadcastGameState();
     }
 
-    /**
-     * 【新增】安全地检查玩家是否拥有要出的所有牌（检查数量）
-     * @param hand 玩家的手牌
-     * @param cardsToPlay 玩家要出的牌
-     * @return 如果拥有，返回true，否则返回false
-     */
     private boolean playerHasCards(List<Card> hand, List<Card> cardsToPlay) {
         if (cardsToPlay.isEmpty()) return true;
-        // 统计手牌中每张牌的数量
         Map<Card, Long> handCounts = hand.stream()
                 .collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
-        // 统计要出的牌中每张牌的数量
         Map<Card, Long> playCounts = cardsToPlay.stream()
                 .collect(Collectors.groupingBy(Function.identity(), Collectors.counting()));
 
-        // 检查要出的每一种牌
         for (Map.Entry<Card, Long> entry : playCounts.entrySet()) {
             Card card = entry.getKey();
             Long countNeeded = entry.getValue();
-            // 如果手牌中没有这张牌，或者数量不够，则验证失败
             if (!handCounts.containsKey(card) || handCounts.get(card) < countNeeded) {
                 return false;
             }
@@ -294,6 +323,7 @@ public class GameRoom {
     private void endGame(String winnerId) {
         this.gameState = GameState.INTERMISSION;
         this.readyPlayers.clear();
+        if (lobby != null) lobby.onRoomStateChanged(roomId);
 
         Player winner = players.get(winnerId).getPlayer();
         boolean isLandlordWinner = winner.isLandlord();
@@ -335,7 +365,7 @@ public class GameRoom {
         payload.put("allPlayerScores", getPlayerScoresMap());
 
         broadcastAll(new Message(MessageType.GAME_OVER, payload));
-        System.out.println("游戏结束，胜利者: " + winner.getName());
+        System.out.println("[房间" + roomId + "] 游戏结束，胜利者: " + winner.getName());
     }
 
     public synchronized void handlePass(String playerId) {
@@ -399,11 +429,14 @@ public class GameRoom {
             playerIds.remove(playerId);
             readyPlayers.remove(playerId);
             String playerName = handler.getPlayer().getName();
-            System.out.println("玩家 " + playerName + "(" + playerId + ") 已断开连接.");
+            System.out.println("[房间" + roomId + "] 玩家 " + playerName + "(" + playerId + ") 已断开连接.");
 
             if (gameState != GameState.WAITING && players.size() < NUM_PLAYERS) {
                 gameState = GameState.INTERMISSION;
+                if (lobby != null) lobby.onRoomStateChanged(roomId);
                 broadcastAll(new Message(MessageType.PROMPT, "玩家 " + playerName + " 已离开游戏，本局游戏结束。等待新玩家加入..."));
+            } else if (lobby != null) {
+                lobby.onRoomStateChanged(roomId);
             }
         }
     }

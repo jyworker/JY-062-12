@@ -1,9 +1,11 @@
 package com.ddz.client;
 
+import com.alibaba.fastjson.JSONArray;
 import com.alibaba.fastjson.JSONObject;
 import com.alibaba.fastjson.TypeReference;
 import com.ddz.common.*;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,6 +18,7 @@ public class UIRenderer {
     private Map<String, Integer> handsCount;
     private String landlordId;
     private Map<String, String> playerNames = new HashMap<>();
+    private List<RoomInfo> roomList = new ArrayList<>();
 
     public synchronized void handleMessage(Message msg, GameClient client) {
         switch (msg.getType()) {
@@ -33,12 +36,82 @@ public class UIRenderer {
                 System.out.println("!! 无效操作: " + msg.a(String.class));
                 break;
 
+            case ROOM_LIST:
+                roomList = JSONArray.parseArray(msg.getContent(), RoomInfo.class);
+                renderRoomList();
+                break;
+
+            case ROOM_LIST_UPDATE: {
+                JSONObject content = JSONObject.parseObject(msg.getContent());
+                String action = content.getString("action");
+                String roomId = content.getString("roomId");
+                if ("CREATE".equals(action)) {
+                    RoomInfo info = content.getObject("roomInfo", RoomInfo.class);
+                    if (info != null) roomList.add(info);
+                } else if ("REMOVE".equals(action)) {
+                    roomList.removeIf(r -> r.getRoomId().equals(roomId));
+                } else if ("UPDATE".equals(action)) {
+                    RoomInfo info = content.getObject("roomInfo", RoomInfo.class);
+                    if (info != null) {
+                        roomList.removeIf(r -> r.getRoomId().equals(roomId));
+                        roomList.add(info);
+                    }
+                }
+                if (!client.isInRoom()) {
+                    renderRoomListUpdate(action, roomId);
+                }
+                break;
+            }
+
+            case ROOM_CREATED: {
+                JSONObject content = JSONObject.parseObject(msg.getContent());
+                String roomId = content.getString("roomId");
+                String roomName = content.getString("roomName");
+                client.setInRoom(true);
+                client.setCurrentRoomId(roomId);
+                client.setCurrentRoomName(roomName);
+                System.out.println("\n========== 房间已创建 ==========");
+                System.out.println("房间ID: " + roomId + "  房间名: " + roomName);
+                System.out.println("等待其他玩家加入...");
+                System.out.println("================================");
+                break;
+            }
+
+            case ROOM_JOINED: {
+                JSONObject content = JSONObject.parseObject(msg.getContent());
+                String roomId = content.getString("roomId");
+                String roomName = content.getString("roomName");
+                client.setInRoom(true);
+                client.setCurrentRoomId(roomId);
+                client.setCurrentRoomName(roomName);
+                System.out.println("\n========== 已加入房间 ==========");
+                System.out.println("房间ID: " + roomId + "  房间名: " + roomName);
+                System.out.println("================================");
+                break;
+            }
+
+            case ROOM_JOIN_FAILED:
+                System.out.println("\n!! 加入房间失败: " + msg.a(String.class));
+                break;
+
+            case ROOM_LEFT: {
+                client.setInRoom(false);
+                client.setCurrentRoomId(null);
+                client.setCurrentRoomName(null);
+                playerNames.clear();
+                landlordId = null;
+                lastPlayedCards = null;
+                handsCount = null;
+                System.out.println("\n已退出房间，返回大厅。");
+                break;
+            }
+
             default:
                 String contentStr = msg.getContent();
                 if (contentStr == null || contentStr.equals("null") || contentStr.isEmpty()) {
                     if (msg.getType() == MessageType.GAME_OVER) {
                         System.out.println("\n================ GAME OVER ================");
-                        System.out.print("游戏结束，按回车键退出程序。");
+                        System.out.print("游戏结束。");
                     }
                     return;
                 }
@@ -50,7 +123,12 @@ public class UIRenderer {
                             client.setPlayerId(content.getString("playerId"));
                         }
                         updatePlayerNames(content.getObject("playerNames", new TypeReference<Map<String, String>>() {}));
-                        System.out.println("注册/更新成功！你的身份是: " + getPlayerDisplayName(client.getPlayerId()) + "。");
+                        if (content.containsKey("roomId")) {
+                            System.out.println("注册成功！你的身份是: " + getPlayerDisplayName(client.getPlayerId()));
+                            System.out.println("房间: " + content.getString("roomName") + " (ID: " + content.getString("roomId") + ")");
+                        } else {
+                            System.out.println("注册成功！你的身份是: " + getPlayerDisplayName(client.getPlayerId()));
+                        }
                         break;
 
                     case GAME_START:
@@ -132,7 +210,7 @@ public class UIRenderer {
                         }
 
                         System.out.println("================================================");
-                        System.out.println("\n本局游戏结束。输入 'ready' 开始下一局，或 'chat <内容>' 聊天。");
+                        System.out.println("\n本局游戏结束。输入 'ready' 开始下一局，'leave' 退出房间，或 'chat <内容>' 聊天。");
                         break;
 
                     case CHAT_MESSAGE:
@@ -143,8 +221,39 @@ public class UIRenderer {
         }
     }
 
+    private void renderRoomList() {
+        System.out.println("\n============== 房间大厅 ==============");
+        if (roomList.isEmpty()) {
+            System.out.println("  当前没有房间。输入 'create [房间名] [密码]' 创建一个房间吧！");
+        } else {
+            System.out.printf("  %-8s %-15s %-6s %-8s %-10s%n", "房间ID", "房间名", "加密", "人数", "状态");
+            System.out.println("  " + "─".repeat(50));
+            for (RoomInfo r : roomList) {
+                String lock = r.isHasPassword() ? "🔒" : "  ";
+                String state = translateState(r.getGameState());
+                System.out.printf("  %-8s %-15s %-6s %d/%-6d %-10s%n",
+                        r.getRoomId(), r.getRoomName(), lock, r.getPlayerCount(), r.getMaxPlayers(), state);
+            }
+        }
+        System.out.println("======================================");
+        System.out.println("命令: create [房间名] [密码] | join <房间ID> [密码] | list");
+    }
+
+    private void renderRoomListUpdate(String action, String roomId) {
+        String actionText;
+        switch (action) {
+            case "CREATE": actionText = "新房间创建"; break;
+            case "REMOVE": actionText = "房间已关闭"; break;
+            case "UPDATE": actionText = "房间状态更新"; break;
+            default: actionText = action;
+        }
+        System.out.println("\n[大厅更新] " + actionText + " - 房间ID: " + roomId + " (输入 'list' 查看最新列表)");
+    }
+
     private void render(GameClient client) {
         System.out.println("\n-------------------- 游戏桌面 --------------------");
+        String roomInfo = "房间: " + client.getCurrentRoomName() + " (" + client.getCurrentRoomId() + ")";
+        System.out.println(roomInfo);
         String role = "";
         if (landlordId != null) {
             role = client.getPlayerId() != null && client.getPlayerId().equals(landlordId) ? " (地主)" : " (农民)";
@@ -192,5 +301,16 @@ public class UIRenderer {
         String name = playerNames.getOrDefault(playerId, "玩家");
         String idSuffix = playerId.length() > 4 ? playerId.substring(playerId.length() - 4) : playerId;
         return name + "(" + idSuffix + ")";
+    }
+
+    private String translateState(String state) {
+        if (state == null) return "未知";
+        switch (state) {
+            case "WAITING": return "等待中";
+            case "BIDDING": return "叫地主";
+            case "PLAYING": return "游戏中";
+            case "INTERMISSION": return "休息中";
+            default: return state;
+        }
     }
 }
